@@ -23,9 +23,9 @@ MODEL_NAME = "gpt-4.1-nano"
 MAX_ARTICLES = 20
 
 
-def get_week_range():
+def get_week_range(today=None):
     """先週の月曜〜日曜の日付範囲を返す"""
-    today = datetime.date.today()
+    today = today or datetime.date.today()
     last_monday = today - datetime.timedelta(days=today.weekday() + 7)
     last_sunday = last_monday + datetime.timedelta(days=6)
     return last_monday, last_sunday
@@ -36,7 +36,7 @@ def get_recent_week_ranges(today=None):
     today = today or datetime.date.today()
     cutoff = today - datetime.timedelta(days=90)
     first_monday = cutoff + datetime.timedelta(days=(7 - cutoff.weekday()) % 7)
-    last_monday, _ = get_week_range()
+    last_monday, _ = get_week_range(today)
 
     ranges = []
     start = first_monday
@@ -134,11 +134,11 @@ def generate_simple(entries, start_date, end_date):
     return "\n".join(lines)
 
 
-def build_post(body, start_date, end_date):
+def build_post(body, start_date, end_date, publish_date=None):
     """Hugo front matter + 本文を組み合わせてファイルパスと内容を返す"""
     period_start = start_date.strftime("%Y年%m月%d日")
     period_end = end_date.strftime("%Y年%m月%d日")
-    today = (end_date + datetime.timedelta(days=1)).isoformat()
+    today = (publish_date or datetime.date.today()).isoformat()
     filepath = f"content/posts/azure-weekly-{start_date.strftime('%Y-%m-%d')}.md"
 
     front_matter = f"""---
@@ -185,7 +185,8 @@ def generate_post(start, end, token, overwrite=False):
     if body is None:
         body = generate_simple(unique, start, end)
 
-    filepath, content = build_post(body, start, end)
+    publish_date = end + datetime.timedelta(days=1) if overwrite else None
+    filepath, content = build_post(body, start, end, publish_date)
 
     if os.path.exists(filepath) and not overwrite:
         print(f"スキップ（既存）: {filepath}")
