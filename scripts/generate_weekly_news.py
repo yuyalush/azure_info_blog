@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Azure週次ニュース記事を自動生成するスクリプト
 
-GitHub Models API (gpt-4o-mini) でAzure公式RSSフィードを日本語まとめ記事に変換し、
+GitHub Models API (gpt-4.1-nano) でAzure公式RSSフィードを日本語まとめ記事に変換し、
 Hugo用Markdownファイルとして出力します。
 """
 
@@ -19,7 +19,8 @@ AZURE_FEEDS = [
 ]
 
 GITHUB_MODELS_ENDPOINT = "https://models.inference.ai.azure.com"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = "gpt-4.1-nano"
+MAX_ARTICLES = 20
 
 
 def get_week_range():
@@ -28,6 +29,21 @@ def get_week_range():
     last_monday = today - datetime.timedelta(days=today.weekday() + 7)
     last_sunday = last_monday + datetime.timedelta(days=6)
     return last_monday, last_sunday
+
+
+def get_recent_week_ranges(today=None):
+    """直近90日間に開始した週の記事期間を返す"""
+    today = today or datetime.date.today()
+    cutoff = today - datetime.timedelta(days=90)
+    first_monday = cutoff + datetime.timedelta(days=(7 - cutoff.weekday()) % 7)
+    last_monday, _ = get_week_range()
+
+    ranges = []
+    start = first_monday
+    while start <= last_monday:
+        ranges.append((start, start + datetime.timedelta(days=6)))
+        start += datetime.timedelta(days=7)
+    return ranges
 
 
 def fetch_entries(feed_url, start_date, end_date):
@@ -57,13 +73,13 @@ def fetch_entries(feed_url, start_date, end_date):
 
 
 def generate_with_ai(entries, start_date, end_date, github_token):
-    """GitHub Models API (gpt-4o-mini) で日本語記事を生成"""
+    """GitHub Models API (gpt-4.1-nano) で日本語記事を生成"""
     client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
 
     period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
     news_text = "\n".join(
         f"- [{e['title']}]({e['link']}) ({e['published']})\n  {e['summary']}"
-        for e in entries[:30]
+        for e in entries[:MAX_ARTICLES]
     )
 
     prompt = f"""あなたはAzureの技術情報を日本語でまとめる専門ブログライターです。
@@ -73,18 +89,19 @@ def generate_with_ai(entries, start_date, end_date, github_token):
 {news_text}
 
 ## 出力要件
-- 完全に日本語で書く
+- 紹介文、見出し、要約は必ず日本語で書く。英語の元記事情報は日本語に翻訳し、英語の文章をそのまま転載しない（製品名・固有名詞・元記事タイトル・URLを除く）
 - Hugo Markdown形式で本文のみ出力（front matterは含めない）
 - 冒頭に「今週のハイライト」を箇条書きで3〜5件まとめる
 - 続いてカテゴリ別（AI・機械学習、コンピューティング、セキュリティ、開発ツール、その他）に整理
 - 各ニュースを2〜3文で日本語要約し、元記事リンクを必ず付ける
+- 個別ニュースの掲載は最大{MAX_ARTICLES}件までとする
 - エンジニア向けの簡潔・実用的な文体で書く
 """
 
     response = client.chat.completions.create(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=3000,
+        max_tokens=6000,
         temperature=0.7,
     )
     return response.choices[0].message.content
@@ -106,11 +123,10 @@ def generate_simple(entries, start_date, end_date):
         f"今週（{period}）のAzure最新情報をまとめてお届けします。\n",
         "## 今週のアップデート\n",
     ]
-    for e in entries:
+    for e in entries[:MAX_ARTICLES]:
         lines.append(f"### [{e['title']}]({e['link']})")
         lines.append(f"*公開日: {e['published']}*\n")
-        if e["summary"]:
-            lines.append(f"{e['summary']}\n")
+        lines.append("この更新の詳細は、リンク先の公式記事をご確認ください。\n")
     lines += [
         "---",
         "*この記事は自動生成されました。詳細は各リンク先をご確認ください。*",
@@ -122,7 +138,7 @@ def build_post(body, start_date, end_date):
     """Hugo front matter + 本文を組み合わせてファイルパスと内容を返す"""
     period_start = start_date.strftime("%Y年%m月%d日")
     period_end = end_date.strftime("%Y年%m月%d日")
-    today = datetime.date.today().isoformat()
+    today = (end_date + datetime.timedelta(days=1)).isoformat()
     filepath = f"content/posts/azure-weekly-{start_date.strftime('%Y-%m-%d')}.md"
 
     front_matter = f"""---
@@ -141,15 +157,7 @@ description: "{period_start}〜{period_end}のAzure最新情報をまとめて�
     return filepath, front_matter + body
 
 
-def main():
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token:
-        print("Error: GITHUB_TOKEN が設定されていません", file=sys.stderr)
-        sys.exit(1)
-
-    start, end = get_week_range()
-    print(f"対象期間: {start} 〜 {end}")
-
+def generate_post(start, end, token, overwrite=False):
     entries = []
     for url in AZURE_FEEDS:
         batch = fetch_entries(url, start, end)
@@ -179,7 +187,7 @@ def main():
 
     filepath, content = build_post(body, start, end)
 
-    if os.path.exists(filepath):
+    if os.path.exists(filepath) and not overwrite:
         print(f"スキップ（既存）: {filepath}")
         return
 
@@ -188,11 +196,30 @@ def main():
         f.write(content)
     print(f"記事作成: {filepath}")
 
-    # GitHub Actions の出力変数に設定
-    gha_output = os.environ.get("GITHUB_OUTPUT")
-    if gha_output:
-        with open(gha_output, "a") as f:
-            f.write(f"filepath={filepath}\n")
+
+def main():
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        print("Error: GITHUB_TOKEN が設定されていません", file=sys.stderr)
+        sys.exit(1)
+
+    regenerate_recent = os.environ.get("REGENERATE_RECENT") == "true"
+    if regenerate_recent:
+        week_ranges = get_recent_week_ranges()
+        print(f"直近3か月の記事を再生成: {len(week_ranges)}週")
+    else:
+        week_ranges = [get_week_range()]
+
+    for start, end in week_ranges:
+        print(f"対象期間: {start} 〜 {end}")
+        generate_post(start, end, token, overwrite=regenerate_recent)
+
+    if not regenerate_recent:
+        gha_output = os.environ.get("GITHUB_OUTPUT")
+        if gha_output:
+            filepath = f"content/posts/azure-weekly-{week_ranges[0][0].strftime('%Y-%m-%d')}.md"
+            with open(gha_output, "a") as f:
+                f.write(f"filepath={filepath}\n")
 
 
 if __name__ == "__main__":

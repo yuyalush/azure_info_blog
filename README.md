@@ -44,6 +44,7 @@ main にプッシュ
 ## 📰 Azureウィークリーニュース自動生成
 
 毎週月曜日 **9:00 JST** に GitHub Actions が自動でAzure最新情報をまとめた記事を生成・投稿します。
+生成設定の変更が `main` に反映された際は、直近3か月分の記事も再生成します。手動実行では「直近3か月の記事を再生成」を選択できます。
 
 ### 実行フロー
 
@@ -53,7 +54,7 @@ main にプッシュ
         ├─① Azure公式RSSフィードを取得
         │     - https://azure.microsoft.com/en-us/blog/feed/
         │     - https://azure.microsoft.com/en-us/updates/feed/
-        ├─② GitHub Models API（gpt-4o-mini）で日本語記事を自動生成
+        ├─② GitHub Models API（gpt-4.1-nano）で日本語記事を自動生成（最大20件）
         │     ※ API利用不可時はRSSデータをそのまま整形（フォールバック）
         ├─③ Hugo Markdown形式で記事ファイルを生成
         │     → content/posts/azure-weekly-YYYY-MM-DD.md
@@ -130,5 +131,5 @@ description: "記事の説明文"
 | テーマ | [PaperMod](https://github.com/adityatelange/hugo-PaperMod) |
 | ホスティング | [GitHub Pages](https://pages.github.com/) |
 | CI/CD | [GitHub Actions](https://github.com/features/actions) |
-| AI記事生成 | [GitHub Models](https://github.com/marketplace/models) (gpt-4o-mini) |
+| AI記事生成 | [GitHub Models](https://github.com/marketplace/models) (gpt-4.1-nano) |
 | 言語 | 日本語 |
