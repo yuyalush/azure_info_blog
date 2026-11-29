@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Azure週次ニュース記事を自動生成するスクリプト
 
-GitHub Models API (openai/gpt-4.1-mini) でAzure公式RSSフィードを日本語まとめ記事に変換し、
+Azure AI Foundry（Azure OpenAI）でAzure公式情報を日本語まとめ記事に変換し、
 Hugo用Markdownファイルとして出力します。
 """
 
@@ -28,13 +28,15 @@ MAX_FEED_PAGES = 30
 UPDATES_PAGE_SIZE = 100
 HTTP_RETRIES = 3
 
-GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference"
-MODEL_NAME = "openai/gpt-4.1-mini"
+DEFAULT_DEPLOYMENT = "gpt-6-luna"
+COGNITIVE_SERVICES_SCOPE = "https://cognitiveservices.azure.com/.default"
+REASONING_EFFORT = "low"
 MAX_ARTICLES = 20
 AI_INPUT_LIMIT = 30
 TITLE_TRANSLATION_BATCH_SIZE = 40
 RECENT_DAYS = 30
-MAX_OUTPUT_TOKENS = 4000
+# 推論モデルは推論トークンも上限に含むため、余裕を持たせる
+MAX_OUTPUT_TOKENS = 16000
 
 
 def get_week_range(today=None):
@@ -354,9 +356,48 @@ def select_ai_entries(entries, limit=AI_INPUT_LIMIT):
     return selected
 
 
-def generate_with_ai(entries, start_date, end_date, github_token):
-    """GitHub Models API (openai/gpt-4.1-mini) で日本語記事を生成"""
-    client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
+def get_ai_settings():
+    """Azure OpenAI の接続先とデプロイ名を環境変数から取得する"""
+    endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "").strip().rstrip("/")
+    if not endpoint:
+        raise RuntimeError("AZURE_OPENAI_ENDPOINT が設定されていません")
+    deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "").strip() or DEFAULT_DEPLOYMENT
+    return endpoint, deployment
+
+
+def create_token_provider():
+    """Entra ID（GitHub Actions では OIDC ログイン）のトークンを返す関数を作る"""
+    from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+    return get_bearer_token_provider(DefaultAzureCredential(), COGNITIVE_SERVICES_SCOPE)
+
+
+def create_client(api_key):
+    """Azure OpenAI v1 エンドポイント向けのクライアントを作る"""
+    endpoint, _ = get_ai_settings()
+    return OpenAI(base_url=f"{endpoint}/openai/v1/", api_key=api_key)
+
+
+def complete(client, prompt):
+    """推論モデル向けのパラメーターでチャット補完を呼び出す"""
+    _, deployment = get_ai_settings()
+    response = client.chat.completions.create(
+        model=deployment,
+        messages=[{"role": "user", "content": prompt}],
+        max_completion_tokens=MAX_OUTPUT_TOKENS,
+        reasoning_effort=REASONING_EFFORT,
+    )
+    if isinstance(response, str) or not getattr(response, "choices", None):
+        raise ValueError(f"AI応答の形式が不正です: {str(response)[:200]}")
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise ValueError("AI応答が出力トークン上限に達しました")
+    return choice.message.content
+
+
+def generate_with_ai(entries, start_date, end_date, api_key):
+    """Azure OpenAI で日本語記事を生成"""
+    client = create_client(api_key)
 
     period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
     selected_entries = select_ai_entries(
@@ -386,7 +427,7 @@ def generate_with_ai(entries, start_date, end_date, github_token):
 
 ## 出力要件
 - 紹介文、見出し、要約は必ず日本語で書く。英語の元記事情報は日本語に翻訳し、英語の文章をそのまま転載しない（製品名・固有名詞・元記事タイトル・URLを除く）
-- Hugo Markdown形式で本文のみ出力（front matterは含めない）
+- Hugo Markdown形式で本文のみ出力（front matterと記事タイトルの「# 」見出しは含めず、「## 」見出しから始める）
 - 冒頭に「今週のハイライト」を箇条書きで3〜5件まとめる
 - 続いてカテゴリ別（AI・機械学習、コンピューティング、セキュリティ、開発ツール、その他）に整理
 - 各ニュースを2〜3文で日本語要約し、元記事リンクを必ず付ける
@@ -394,38 +435,24 @@ def generate_with_ai(entries, start_date, end_date, github_token):
 - エンジニア向けの簡潔・実用的な文体で書く
 """
 
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=MAX_OUTPUT_TOKENS,
-        temperature=0.7,
-    )
-    return response.choices[0].message.content
+    return complete(client, prompt)
 
 
-def translate_titles_with_ai(entries, github_token):
+def translate_titles_with_ai(entries, api_key):
     """一覧掲載用タイトルをAIで日本語に翻訳する"""
-    client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
+    client = create_client(api_key)
     translated = []
     for offset in range(0, len(entries), TITLE_TRANSLATION_BATCH_SIZE):
         batch = entries[offset:offset + TITLE_TRANSLATION_BATCH_SIZE]
         titles = json.dumps([entry["title"] for entry in batch], ensure_ascii=False)
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[{
-                "role": "user",
-                "content": (
-                    "次のAzureニュースのタイトルを日本語に翻訳してください。"
-                    "製品名などの固有名詞は維持してください。"
-                    "入力と同じ順序・件数の日本語タイトルだけをJSON配列で返し、"
-                    "説明やMarkdownは付けないでください。\n"
-                    f"{titles}"
-                ),
-            }],
-            max_tokens=MAX_OUTPUT_TOKENS,
-            temperature=0,
+        content = complete(
+            client,
+            "次のAzureニュースのタイトルを日本語に翻訳してください。"
+            "製品名などの固有名詞は維持してください。"
+            "入力と同じ順序・件数の日本語タイトルだけをJSON配列で返し、"
+            "説明やMarkdownは付けないでください。\n"
+            f"{titles}",
         )
-        content = response.choices[0].message.content
         try:
             batch_titles = json.loads(content)
         except (TypeError, json.JSONDecodeError) as e:
@@ -440,7 +467,17 @@ def translate_titles_with_ai(entries, github_token):
     return translated
 
 
-def generate_article_body(entries, start_date, end_date, github_token):
+def strip_leading_h1(text):
+    """ページタイトルと重複する先頭の H1 見出しを取り除く"""
+    if not text:
+        return text
+    lines = text.lstrip().splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+    return "\n".join(lines).lstrip("\n")
+
+
+def generate_article_body(entries, start_date, end_date, api_key):
     """要約記事と、要約対象外タイトルの日本語リンク一覧を組み立てる"""
     prioritized = select_ai_entries(entries, limit=MAX_ARTICLES)
     summarized_links = {normalize_url(entry["link"]) for entry in prioritized}
@@ -449,12 +486,12 @@ def generate_article_body(entries, start_date, end_date, github_token):
         if normalize_url(entry["link"]) not in summarized_links
     ]
 
-    summary = generate_with_ai(prioritized, start_date, end_date, github_token)
+    summary = strip_leading_h1(generate_with_ai(prioritized, start_date, end_date, api_key))
     if not summary or not summary.strip():
         raise ValueError("AI生成結果が空です")
 
     if remaining:
-        titles = translate_titles_with_ai(remaining, github_token)
+        titles = translate_titles_with_ai(remaining, api_key)
         lines = ["", "## その他の更新", ""]
         for entry, title in zip(remaining, titles):
             lines.append(
@@ -533,7 +570,7 @@ def generate_post(start, end, token, overwrite=False):
         return
 
     try:
-        print("GitHub Models API で記事生成中...")
+        print("Azure OpenAI で記事生成中...")
         body = generate_article_body(unique, start, end, token)
         print("AI生成完了")
     except Exception as e:
@@ -597,9 +634,11 @@ def generate_normal_post(today, token):
 
 
 def main():
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token:
-        print("Error: GITHUB_TOKEN が設定されていません", file=sys.stderr)
+    try:
+        get_ai_settings()
+        token = create_token_provider()
+    except Exception as e:
+        print(f"Error: Azure OpenAI の設定に失敗しました: {e}", file=sys.stderr)
         sys.exit(1)
 
     regenerate_recent = os.environ.get("REGENERATE_RECENT") == "true"

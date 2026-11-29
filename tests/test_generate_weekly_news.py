@@ -111,7 +111,8 @@ class GeneratePostTests(unittest.TestCase):
                 "tags": [],
             }
             with (
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                mock.patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com/"}),
+                mock.patch.object(news, "create_token_provider", return_value=lambda: "token"),
                 mock.patch.object(news, "get_week_range", return_value=(self.start, self.end)),
                 mock.patch.object(news, "fetch_blog_entries", return_value=[entry]),
                 mock.patch.object(news, "fetch_updates_rss_entries", return_value=[]),
@@ -128,7 +129,8 @@ class GeneratePostTests(unittest.TestCase):
             os.chdir(working_dir)
             self.addCleanup(lambda: os.chdir(original_dir))
             with (
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                mock.patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com/"}),
+                mock.patch.object(news, "create_token_provider", return_value=lambda: "token"),
                 mock.patch.object(news, "get_week_range", return_value=(self.start, self.end)),
                 mock.patch.object(news, "fetch_blog_entries", side_effect=RuntimeError("feed down")),
                 mock.patch.object(news, "fetch_updates_rss_entries", return_value=[]),
@@ -251,9 +253,12 @@ class WeekRangeTests(unittest.TestCase):
 
 
 class ModelRequestTests(unittest.TestCase):
-    def test_uses_github_models_endpoint_model_and_output_limit(self):
+    def test_uses_azure_openai_endpoint_deployment_and_reasoning_params(self):
         completion = types.SimpleNamespace(
-            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="日本語"))]
+            choices=[types.SimpleNamespace(
+                finish_reason="stop",
+                message=types.SimpleNamespace(content="日本語"),
+            )]
         )
         client = mock.Mock()
         client.chat.completions.create.return_value = completion
@@ -267,7 +272,10 @@ class ModelRequestTests(unittest.TestCase):
             for index in range(35)
         ]
 
-        with mock.patch.object(news, "OpenAI", return_value=client) as openai_client:
+        with (
+            mock.patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com/"}),
+            mock.patch.object(news, "OpenAI", return_value=client) as openai_client,
+        ):
             result = news.generate_with_ai(
                 entries,
                 datetime.date(2026, 11, 2),
@@ -276,12 +284,15 @@ class ModelRequestTests(unittest.TestCase):
             )
 
         openai_client.assert_called_once_with(
-            base_url="https://models.github.ai/inference",
+            base_url="https://example.cognitiveservices.azure.com/openai/v1/",
             api_key="token",
         )
         request = client.chat.completions.create.call_args.kwargs
-        self.assertEqual(request["model"], "openai/gpt-4.1-mini")
-        self.assertEqual(request["max_tokens"], 4000)
+        self.assertEqual(request["model"], "gpt-6-luna")
+        self.assertEqual(request["max_completion_tokens"], news.MAX_OUTPUT_TOKENS)
+        self.assertEqual(request["reasoning_effort"], "low")
+        self.assertNotIn("max_tokens", request)
+        self.assertNotIn("temperature", request)
         prompt = request["messages"][0]["content"]
         self.assertEqual(prompt.count("- [News "), 20)
         self.assertEqual(result, "日本語")
@@ -552,6 +563,55 @@ class AzureFeedTests(unittest.TestCase):
         self.assertEqual(sources, {"blog", "updates"})
         self.assertIn("updates 0", titles)
         self.assertIn("updates 1", titles)
+
+
+class AzureOpenAIResponseTests(unittest.TestCase):
+    def call_complete(self, response):
+        client = mock.Mock()
+        client.chat.completions.create.return_value = response
+        with mock.patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com/"}):
+            return news.complete(client, "prompt")
+
+    def test_text_response_is_rejected(self):
+        # 終了済みのエンドポイントは 200 "OK" を返し、SDK が文字列を返す
+        with self.assertRaises(ValueError):
+            self.call_complete("OK")
+
+    def test_length_finish_reason_is_rejected(self):
+        response = types.SimpleNamespace(choices=[types.SimpleNamespace(
+            finish_reason="length",
+            message=types.SimpleNamespace(content=""),
+        )])
+        with self.assertRaises(ValueError):
+            self.call_complete(response)
+
+    def test_deployment_can_be_overridden_by_environment(self):
+        client = mock.Mock()
+        client.chat.completions.create.return_value = types.SimpleNamespace(choices=[
+            types.SimpleNamespace(finish_reason="stop", message=types.SimpleNamespace(content="ok"))
+        ])
+        env = {"AZURE_OPENAI_ENDPOINT": "https://example.test", "AZURE_OPENAI_DEPLOYMENT": "custom"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(news.complete(client, "prompt"), "ok")
+        self.assertEqual(client.chat.completions.create.call_args.kwargs["model"], "custom")
+
+    def test_main_fails_without_endpoint(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(news, "generate_normal_post") as generate,
+            self.assertRaises(SystemExit) as raised,
+        ):
+            news.main()
+        self.assertEqual(raised.exception.code, 1)
+        generate.assert_not_called()
+
+
+class StripLeadingH1Tests(unittest.TestCase):
+    def test_leading_h1_is_removed(self):
+        self.assertEqual(news.strip_leading_h1("# タイトル\n\n## 今週のハイライト\n- a"), "## 今週のハイライト\n- a")
+
+    def test_h2_is_kept(self):
+        self.assertEqual(news.strip_leading_h1("## 今週のハイライト"), "## 今週のハイライト")
 
 
 if __name__ == "__main__":
