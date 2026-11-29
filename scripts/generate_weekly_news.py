@@ -6,17 +6,20 @@ Hugo用Markdownファイルとして出力します。
 """
 
 import datetime
+import html
+import json
 import os
 import re
 import sys
+from urllib.parse import urlencode, urljoin, urlparse
+from urllib.request import urlopen
 
 import feedparser
 from openai import OpenAI
 
-AZURE_FEEDS = [
-    "https://azure.microsoft.com/en-us/blog/feed/",
-    "https://azure.microsoft.com/en-us/updates/feed/",
-]
+AZURE_BLOG_FEED = "https://azure.microsoft.com/en-us/blog/feed/"
+AZURE_UPDATES_API = "https://www.microsoft.com/releasecommunications/api/v2/azure"
+MAX_FEED_PAGES = 30
 
 GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference"
 MODEL_NAME = "openai/gpt-4.1-mini"
@@ -48,30 +51,182 @@ def get_recent_week_ranges(today=None):
     return ranges
 
 
-def fetch_entries(feed_url, start_date, end_date):
-    """RSS feedから指定期間のエントリを取得"""
+def parse_date(value):
+    """フィード/APIの日付値をdateに変換する"""
+    if isinstance(value, (tuple, list)):
+        return datetime.date(*value[:3])
+    if not value:
+        return None
     try:
-        feed = feedparser.parse(feed_url)
-        result = []
-        for entry in feed.entries:
-            pub_date = None
-            for attr in ("published_parsed", "updated_parsed"):
-                t = getattr(entry, attr, None)
-                if t:
-                    pub_date = datetime.date(*t[:3])
-                    break
-            if pub_date and start_date <= pub_date <= end_date:
-                summary = re.sub(r"<[^>]+>", "", entry.get("summary", ""))[:400].strip()
-                result.append({
-                    "title": entry.get("title", "").strip(),
-                    "link": entry.get("link", ""),
-                    "summary": summary,
-                    "published": pub_date.isoformat(),
-                })
-        return result
-    except Exception as e:
-        print(f"Warning: {feed_url} の取得失敗: {e}", file=sys.stderr)
-        return []
+        return datetime.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def clean_html(value):
+    """HTMLを除去してテキストを返す"""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", value or ""))
+    return " ".join(text.split())
+
+
+def fetch_blog_entries(start_date, end_date):
+    """Azure Blog RSSを過去ページへ辿り、対象期間の記事を返す"""
+    entries = []
+    for page in range(1, MAX_FEED_PAGES + 1):
+        feed_url = AZURE_BLOG_FEED if page == 1 else f"{AZURE_BLOG_FEED}?paged={page}"
+        try:
+            with urlopen(feed_url, timeout=30) as response:
+                feed = feedparser.parse(response.read())
+        except Exception as e:
+            print(f"Warning: {feed_url} の取得失敗: {e}", file=sys.stderr)
+            raise RuntimeError(f"Azure Blog取得失敗: {e}") from e
+
+        page_entries = []
+        page_dates = []
+        for item in feed.entries:
+            pub_date = parse_date(
+                item.get("published_parsed") or item.get("updated_parsed")
+            )
+            if pub_date:
+                page_dates.append(pub_date)
+            if not pub_date or not start_date <= pub_date <= end_date:
+                continue
+            page_entries.append({
+                "source": "blog",
+                "title": (item.get("title") or "").strip(),
+                "link": item.get("link", ""),
+                "summary": clean_html(item.get("summary", ""))[:400],
+                "published": pub_date.isoformat(),
+                "status": "",
+                "tags": [],
+            })
+        entries.extend(page_entries)
+        if not feed.entries or (page_dates and min(page_dates) < start_date):
+            break
+    return entries
+
+
+def fetch_updates_entries(start_date, end_date):
+    """Release Communications OData APIをページングして対象期間の更新を返す"""
+    next_url = AZURE_UPDATES_API + "?" + urlencode({
+        "$filter": (
+            f"created ge {start_date.isoformat()}T00:00:00Z and "
+            f"created lt {(end_date + datetime.timedelta(days=1)).isoformat()}T00:00:00Z"
+        ),
+        "$top": 100,
+    })
+    entries = []
+    visited_urls = set()
+
+    for _ in range(MAX_FEED_PAGES):
+        if next_url in visited_urls:
+            print(f"Warning: OData nextLink の循環を検出: {next_url}", file=sys.stderr)
+            break
+        visited_urls.add(next_url)
+        try:
+            with urlopen(next_url, timeout=30) as response:
+                page = json.loads(response.read().decode("utf-8"))
+        except Exception as e:
+            print(f"Warning: {next_url} の取得失敗: {e}", file=sys.stderr)
+            raise RuntimeError(f"Azure Updates取得失敗: {e}") from e
+
+        for item in page.get("value", []):
+            pub_date = parse_date(item.get("created"))
+            if not pub_date or not start_date <= pub_date <= end_date:
+                continue
+            item_id = item.get("id", "")
+            tags = item.get("tags", [])
+            if isinstance(tags, str):
+                tags = [tags]
+            elif isinstance(tags, list):
+                tags = [
+                    str(tag.get("name", tag.get("title", "")) or "") if isinstance(tag, dict)
+                    else str(tag or "")
+                    for tag in tags
+                ]
+            else:
+                tags = []
+            entries.append({
+                "source": "updates",
+                "title": (item.get("title") or "").strip(),
+                "link": f"https://azure.microsoft.com/updates?id={item_id}",
+                "summary": clean_html(item.get("description", ""))[:400],
+                "published": pub_date.isoformat(),
+                "status": item.get("status", ""),
+                "tags": tags,
+            })
+
+        next_link = page.get("@odata.nextLink")
+        if not next_link:
+            break
+        next_url = urljoin(AZURE_UPDATES_API, next_link)
+        if (
+            urlparse(next_url).netloc != "www.microsoft.com"
+            or not next_url.startswith("https://")
+        ):
+            raise RuntimeError("Azure Updates APIが不正なnextLinkを返しました")
+    else:
+        print(f"Warning: ODataページ数が上限({MAX_FEED_PAGES})に達しました", file=sys.stderr)
+    return entries
+
+
+def fetch_entries(start_date, end_date):
+    """Azure BlogとAzure Updatesから対象期間のエントリを取得"""
+    entries = []
+    failures = []
+    for fetcher in (fetch_blog_entries, fetch_updates_entries):
+        try:
+            entries.extend(fetcher(start_date, end_date))
+        except Exception as e:
+            failures.append(str(e))
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return entries
+
+
+def select_ai_entries(entries, limit=AI_INPUT_LIMIT):
+    """両ソースを確保しつつGA・Retirementを優先してAI入力を選ぶ"""
+    def rank(entry):
+        tags = entry.get("tags", [])
+        if isinstance(tags, str):
+            tags = [tags]
+        status = (entry.get("status") or "").casefold()
+        is_priority = status == "launched" or any(
+            "retirement" in str(tag).casefold() for tag in tags
+        )
+        return (is_priority, entry["published"], entry["link"], entry["title"])
+
+    grouped = {}
+    unique_entries = {}
+    for entry in entries:
+        key = entry.get("link") or f"{entry.get('source')}:{entry.get('title')}"
+        unique_entries.setdefault(key, entry)
+    for entry in unique_entries.values():
+        grouped.setdefault(entry.get("source", "unknown"), []).append(entry)
+    for source_entries in grouped.values():
+        source_entries.sort(key=rank, reverse=True)
+
+    sources = sorted(grouped)
+    quota = limit // len(sources) if sources else 0
+    selected = []
+    selected_links = set()
+    for source in sources:
+        for entry in grouped[source][:quota]:
+            if entry["link"] not in selected_links:
+                selected.append(entry)
+                selected_links.add(entry["link"])
+
+    remaining = sorted(
+        (
+            entry for entry in unique_entries.values()
+            if entry["link"] not in selected_links
+        ),
+        key=rank,
+        reverse=True,
+    )
+    selected.extend(remaining[:limit - len(selected)])
+    selected.sort(key=lambda entry: (entry["published"], entry["link"]), reverse=True)
+    return selected
 
 
 def generate_with_ai(entries, start_date, end_date, github_token):
@@ -79,10 +234,21 @@ def generate_with_ai(entries, start_date, end_date, github_token):
     client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
 
     period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
-    news_text = "\n".join(
-        f"- [{e['title']}]({e['link']}) ({e['published']})\n  {e['summary']}"
-        for e in entries[:AI_INPUT_LIMIT]
-    )
+    selected_entries = select_ai_entries(entries)
+    news_items = []
+    for entry in selected_entries:
+        metadata = [entry.get("source", "Azure")]
+        if entry.get("status"):
+            metadata.append(entry["status"])
+        if entry.get("tags"):
+            tags = entry["tags"] if isinstance(entry["tags"], list) else [entry["tags"]]
+            metadata.extend(str(tag) for tag in tags)
+        news_items.append(
+            f"- [{entry['title']}]({entry['link']}) "
+            f"({entry['published']} / {', '.join(metadata)})\n"
+            f"  {entry['summary']}"
+        )
+    news_text = "\n".join(news_items)
 
     prompt = f"""あなたはAzureの技術情報を日本語でまとめる専門ブログライターです。
 以下の{period}のAzure公式情報を元に、日本語のAzureウィークリーニュース記事を作成してください。
@@ -183,11 +349,13 @@ def generate_post(start, end, token, overwrite=False):
         print(f"スキップ（既存）: {filepath}")
         return
 
-    entries = []
-    for url in AZURE_FEEDS:
-        batch = fetch_entries(url, start, end)
-        print(f"  {len(batch)}件 <- {url}")
-        entries.extend(batch)
+    try:
+        entries = fetch_entries(start, end)
+    except Exception as e:
+        print(f"Warning: ニュース取得失敗 ({type(e).__name__}: {e})")
+        print(f"再生成スキップ（ニュース取得失敗）: {filepath}")
+        return
+    print(f"  {len(entries)}件 <- Azure Blog / Azure Updates")
 
     # 重複除去（リンクで判定）して新しい順に並べる
     seen: set[str] = set()

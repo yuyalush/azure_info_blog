@@ -51,11 +51,11 @@ main にプッシュ
 ```
 毎週月曜 9:00 JST（cron: 0 0 * * 1）
   └─▶ weekly-news.yml が起動
-        ├─① Azure公式RSSフィードを取得
-        │     - https://azure.microsoft.com/en-us/blog/feed/
-        │     - https://azure.microsoft.com/en-us/updates/feed/
+        ├─① Azure Blog RSSとAzure Updates APIから公式情報を取得
+        │     - Azure Blog: https://azure.microsoft.com/en-us/blog/feed/ （pagedで過去記事を取得）
+        │     - Azure Updates: https://www.microsoft.com/releasecommunications/api/v2/azure （ODataページング）
         ├─② GitHub Models API（openai/gpt-4.1-mini）で日本語記事を自動生成（最大20件）
-        │     ※ API利用不可時はRSSデータをそのまま整形（フォールバック）
+        │     ※ モデルAPI利用不可時は収集データを日本語テンプレートで整形（フォールバック）
         ├─③ Hugo Markdown形式で記事ファイルを生成
         │     → content/posts/azure-weekly-YYYY-MM-DD.md
         ├─④ リポジトリへコミット・プッシュ
