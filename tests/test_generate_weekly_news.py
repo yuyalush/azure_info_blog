@@ -390,10 +390,25 @@ class AzureFeedTests(unittest.TestCase):
     def test_updates_rss_only_returns_recent_in_range_entries(self):
         rss_entries = [
             {
-                "published_parsed": (2026, 11, 20, 0, 0, 0),
-                "title": "Recent update",
+                "published_parsed": (2026, 11, 28, 0, 0, 0),
+                "title": "Newest preview",
                 "link": "https://azure.microsoft.com/en-us/updates?id=123",
                 "summary": "<p>Recent description</p>",
+                "tags": [{"term": "In preview"}, {"term": "Networking"}],
+            },
+            {
+                "published_parsed": (2026, 11, 25, 0, 0, 0),
+                "title": "Older GA",
+                "link": "https://azure.microsoft.com/en-us/updates?id=124",
+                "summary": "Launched update",
+                "tags": [{"term": "Launched"}, {"term": "Compute"}],
+            },
+            {
+                "published_parsed": (2026, 11, 24, 0, 0, 0),
+                "title": "Older retirement",
+                "link": "https://azure.microsoft.com/en-us/updates?id=125",
+                "summary": "Retirement update",
+                "tags": [{"term": "In development"}, {"term": "Retirements"}],
             },
             {
                 "published_parsed": (2026, 10, 1, 0, 0, 0),
@@ -415,9 +430,21 @@ class AzureFeedTests(unittest.TestCase):
                 datetime.date(2026, 11, 29),
             )
 
-        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(entries), 3)
         self.assertEqual(entries[0]["link"], "https://azure.microsoft.com/updates?id=123")
         self.assertEqual(entries[0]["summary"], "Recent description")
+        self.assertEqual(entries[0]["status"], "In preview")
+        self.assertEqual(entries[0]["tags"], ["In preview", "Networking"])
+        self.assertEqual(entries[1]["status"], "Launched")
+        self.assertEqual(entries[1]["tags"], ["Launched", "Compute"])
+        self.assertEqual(entries[2]["status"], "In development")
+        self.assertEqual(entries[2]["tags"], ["In development", "Retirements"])
+
+        selected = news.select_ai_entries(entries, limit=2)
+        self.assertEqual(
+            {entry["title"] for entry in selected},
+            {"Older GA", "Older retirement"},
+        )
 
     def test_http_request_retries_transient_error_then_succeeds(self):
         response = self.http_response(b"ok")

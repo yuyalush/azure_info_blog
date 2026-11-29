@@ -159,6 +159,20 @@ def fetch_updates_rss_entries(start_date, end_date):
         query = parse_qs(urlsplit(item.get("link", "")).query)
         if query.get("id"):
             item_id = query["id"][0]
+        tags = [
+            str(tag.get("term", "") or "").strip()
+            for tag in item.get("tags", [])
+            if isinstance(tag, dict) and tag.get("term")
+        ]
+        statuses = {
+            "launched": "Launched",
+            "in preview": "In preview",
+            "in development": "In development",
+        }
+        status = next(
+            (statuses[tag.casefold()] for tag in tags if tag.casefold() in statuses),
+            "",
+        )
         entries.append({
             "source": "updates",
             "title": (item.get("title") or "").strip(),
@@ -168,8 +182,8 @@ def fetch_updates_rss_entries(start_date, end_date):
             ),
             "summary": clean_html(item.get("summary", ""))[:400],
             "published": pub_date.isoformat(),
-            "status": "",
-            "tags": [],
+            "status": status,
+            "tags": tags,
         })
     return entries
 
