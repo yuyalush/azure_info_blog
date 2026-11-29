@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Azure週次ニュース記事を自動生成するスクリプト
 
-GitHub Models API (gpt-4.1-nano) でAzure公式RSSフィードを日本語まとめ記事に変換し、
+GitHub Models API (openai/gpt-4.1-mini) でAzure公式RSSフィードを日本語まとめ記事に変換し、
 Hugo用Markdownファイルとして出力します。
 """
 
@@ -18,9 +18,11 @@ AZURE_FEEDS = [
     "https://azure.microsoft.com/en-us/updates/feed/",
 ]
 
-GITHUB_MODELS_ENDPOINT = "https://models.inference.ai.azure.com"
-MODEL_NAME = "gpt-4.1-nano"
+GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference"
+MODEL_NAME = "openai/gpt-4.1-mini"
 MAX_ARTICLES = 20
+AI_INPUT_LIMIT = 30
+MAX_OUTPUT_TOKENS = 4000
 
 
 def get_week_range(today=None):
@@ -73,13 +75,13 @@ def fetch_entries(feed_url, start_date, end_date):
 
 
 def generate_with_ai(entries, start_date, end_date, github_token):
-    """GitHub Models API (gpt-4.1-nano) で日本語記事を生成"""
+    """GitHub Models API (openai/gpt-4.1-mini) で日本語記事を生成"""
     client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
 
     period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
     news_text = "\n".join(
         f"- [{e['title']}]({e['link']}) ({e['published']})\n  {e['summary']}"
-        for e in entries[:MAX_ARTICLES]
+        for e in entries[:AI_INPUT_LIMIT]
     )
 
     prompt = f"""あなたはAzureの技術情報を日本語でまとめる専門ブログライターです。
@@ -101,7 +103,7 @@ def generate_with_ai(entries, start_date, end_date, github_token):
     response = client.chat.completions.create(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=6000,
+        max_tokens=MAX_OUTPUT_TOKENS,
         temperature=0.7,
     )
     return response.choices[0].message.content
@@ -123,7 +125,12 @@ def generate_simple(entries, start_date, end_date):
         f"今週（{period}）のAzure最新情報をまとめてお届けします。\n",
         "## 今週のアップデート\n",
     ]
-    for e in entries[:MAX_ARTICLES]:
+    recent_entries = sorted(
+        entries,
+        key=lambda e: (e["published"], e["link"], e["title"]),
+        reverse=True,
+    )
+    for e in recent_entries[:MAX_ARTICLES]:
         lines.append(f"### [{e['title']}]({e['link']})")
         lines.append(f"*公開日: {e['published']}*\n")
         lines.append("この更新の詳細は、リンク先の公式記事をご確認ください。\n")
@@ -157,45 +164,80 @@ description: "{period_start}〜{period_end}のAzure最新情報をまとめて�
     return filepath, front_matter + body
 
 
+def get_existing_publish_date(filepath):
+    """既存記事の日付が取得できれば返す"""
+    try:
+        with open(filepath, encoding="utf-8") as post:
+            match = re.search(r"^date:\s*['\"]?(\d{4}-\d{2}-\d{2})", post.read(), re.MULTILINE)
+        if match:
+            return datetime.date.fromisoformat(match.group(1))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def generate_post(start, end, token, overwrite=False):
+    filepath = f"content/posts/azure-weekly-{start.strftime('%Y-%m-%d')}.md"
+    exists = os.path.exists(filepath)
+    if exists and not overwrite:
+        print(f"スキップ（既存）: {filepath}")
+        return
+
     entries = []
     for url in AZURE_FEEDS:
         batch = fetch_entries(url, start, end)
         print(f"  {len(batch)}件 <- {url}")
         entries.extend(batch)
 
-    # 重複除去（リンクで判定）
+    # 重複除去（リンクで判定）して新しい順に並べる
     seen: set[str] = set()
     unique = []
     for e in entries:
         if e["link"] not in seen:
             seen.add(e["link"])
             unique.append(e)
+    unique.sort(key=lambda e: (e["published"], e["link"], e["title"]), reverse=True)
     print(f"取得完了: {len(unique)}件（重複除去後）")
 
+    if overwrite and exists and not unique:
+        print(f"再生成スキップ（対象期間のニュースなし）: {filepath}")
+        return
+
     body = None
+    ai_failed = False
     if unique:
         try:
             print("GitHub Models API で記事生成中...")
             body = generate_with_ai(unique, start, end, token)
+            if not body or not body.strip():
+                raise ValueError("AI生成結果が空です")
             print("AI生成完了")
         except Exception as e:
-            print(f"Warning: AI生成失敗 ({e})、シンプル形式にフォールバック")
+            ai_failed = True
+            print(
+                f"Warning: AI生成失敗 ({type(e).__name__}: {e})、"
+                "シンプル形式にフォールバック"
+            )
+
+    if overwrite and exists and ai_failed:
+        print(f"再生成スキップ（AI生成失敗）: {filepath}")
+        return
 
     if body is None:
         body = generate_simple(unique, start, end)
 
-    publish_date = end + datetime.timedelta(days=1) if overwrite else None
-    filepath, content = build_post(body, start, end, publish_date)
-
-    if os.path.exists(filepath) and not overwrite:
-        print(f"スキップ（既存）: {filepath}")
-        return
+    publish_date = get_existing_publish_date(filepath) if exists and overwrite else None
+    if overwrite and publish_date is None:
+        publish_date = end + datetime.timedelta(days=1)
+    _, content = build_post(body, start, end, publish_date)
 
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(content)
-    print(f"記事作成: {filepath}")
+    if overwrite and exists:
+        print(f"再生成上書き: {filepath}")
+    else:
+        print(f"記事作成: {filepath}")
 
 
 def main():

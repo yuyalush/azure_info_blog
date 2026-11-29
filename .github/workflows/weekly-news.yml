@@ -1,12 +1,6 @@
 name: Azure週次ニュース自動生成・公開
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/weekly-news.yml
-      - scripts/generate_weekly_news.py
   schedule:
     - cron: '0 0 * * 1'  # 毎週月曜 0:00 UTC = 9:00 JST
   workflow_dispatch:
@@ -53,7 +47,7 @@ jobs:
       - name: Generate weekly news article
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REGENERATE_RECENT: ${{ github.event_name == 'push' || inputs.regenerate_recent }}
+          REGENERATE_RECENT: ${{ github.event_name == 'workflow_dispatch' && inputs.regenerate_recent }}
         run: python scripts/generate_weekly_news.py
 
       - name: Commit and push article

@@ -44,7 +44,7 @@ main にプッシュ
 ## 📰 Azureウィークリーニュース自動生成
 
 毎週月曜日 **9:00 JST** に GitHub Actions が自動でAzure最新情報をまとめた記事を生成・投稿します。
-生成設定の変更が `main` に反映された際は、直近3か月分の記事も再生成します。手動実行では「直近3か月の記事を再生成」を選択できます。
+直近3か月分の再生成は、手動実行で「直近3か月の記事を再生成」を選択した場合のみ行われます。ニュースがない週やAI生成に失敗した週は、既存記事を保持してスキップします。
 
 ### 実行フロー
 
@@ -54,13 +54,15 @@ main にプッシュ
         ├─① Azure公式RSSフィードを取得
         │     - https://azure.microsoft.com/en-us/blog/feed/
         │     - https://azure.microsoft.com/en-us/updates/feed/
-        ├─② GitHub Models API（gpt-4.1-nano）で日本語記事を自動生成（最大20件）
+        ├─② GitHub Models API（openai/gpt-4.1-mini）で日本語記事を自動生成（最大20件）
         │     ※ API利用不可時はRSSデータをそのまま整形（フォールバック）
         ├─③ Hugo Markdown形式で記事ファイルを生成
         │     → content/posts/azure-weekly-YYYY-MM-DD.md
         ├─④ リポジトリへコミット・プッシュ
         └─⑤ Hugo ビルド → GitHub Pages デプロイ
 ```
+
+モデルは、`gpt-4o-mini` より指示追従・推論性能が向上したGPT-4.1 miniを選び、日本語翻訳・要約の品質を高めます。小型モデルを週1回だけ利用し、出力を最大4,000トークンに制限して利用量を抑えます。
 
 **ワークフロー**: [`.github/workflows/weekly-news.yml`](.github/workflows/weekly-news.yml)  
 **スクリプト**: [`scripts/generate_weekly_news.py`](scripts/generate_weekly_news.py)
@@ -131,5 +133,5 @@ description: "記事の説明文"
 | テーマ | [PaperMod](https://github.com/adityatelange/hugo-PaperMod) |
 | ホスティング | [GitHub Pages](https://pages.github.com/) |
 | CI/CD | [GitHub Actions](https://github.com/features/actions) |
-| AI記事生成 | [GitHub Models](https://github.com/marketplace/models) (gpt-4.1-nano) |
+| AI記事生成 | [GitHub Models](https://github.com/marketplace/models) (openai/gpt-4.1-mini) |
 | 言語 | 日本語 |
