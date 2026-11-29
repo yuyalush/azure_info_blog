@@ -18,17 +18,17 @@ theme = 'PaperMod'
   [[menu.main]]
     identifier = 'home'
     name = 'ホーム'
-    url = '/azure_info_blog/'
+    url = '/'
     weight = 1
   [[menu.main]]
     identifier = 'posts'
     name = '記事一覧'
-    url = '/azure_info_blog/posts/'
+    url = 'posts/'
     weight = 2
   [[menu.main]]
     identifier = 'tags'
     name = 'タグ'
-    url = '/azure_info_blog/tags/'
+    url = 'tags/'
     weight = 3
 
 [taxonomies]
