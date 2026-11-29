@@ -11,7 +11,10 @@ import json
 import os
 import re
 import sys
-from urllib.parse import urlencode, urljoin, urlparse
+import time
+from itertools import count
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import urlopen
 
 import feedparser
@@ -20,6 +23,8 @@ from openai import OpenAI
 AZURE_BLOG_FEED = "https://azure.microsoft.com/en-us/blog/feed/"
 AZURE_UPDATES_API = "https://www.microsoft.com/releasecommunications/api/v2/azure"
 MAX_FEED_PAGES = 30
+UPDATES_PAGE_SIZE = 100
+HTTP_RETRIES = 3
 
 GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference"
 MODEL_NAME = "openai/gpt-4.1-mini"
@@ -69,14 +74,40 @@ def clean_html(value):
     return " ".join(text.split())
 
 
+def read_url_with_retry(url):
+    """一時的なHTTP/ネットワーク障害時にURLを最大3回試行する"""
+    for attempt in range(HTTP_RETRIES):
+        try:
+            with urlopen(url, timeout=30) as response:
+                return response.read()
+        except Exception as e:
+            if isinstance(e, HTTPError):
+                retryable = e.code in (408, 429, 500, 502, 503, 504)
+            else:
+                retryable = isinstance(
+                    e,
+                    (URLError, TimeoutError, ConnectionError, OSError),
+                )
+            if not retryable or attempt + 1 == HTTP_RETRIES:
+                raise RuntimeError(
+                    f"HTTP取得失敗 ({attempt + 1}/{HTTP_RETRIES}): {url}: {e}"
+                ) from e
+            delay = attempt + 1
+            print(
+                f"Warning: HTTP取得を再試行します "
+                f"({attempt + 1}/{HTTP_RETRIES}, {delay}秒後): {url}: {e}",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+
 def fetch_blog_entries(start_date, end_date):
     """Azure Blog RSSを過去ページへ辿り、対象期間の記事を返す"""
     entries = []
     for page in range(1, MAX_FEED_PAGES + 1):
         feed_url = AZURE_BLOG_FEED if page == 1 else f"{AZURE_BLOG_FEED}?paged={page}"
         try:
-            with urlopen(feed_url, timeout=30) as response:
-                feed = feedparser.parse(response.read())
+            feed = feedparser.parse(read_url_with_retry(feed_url))
         except Exception as e:
             print(f"Warning: {feed_url} の取得失敗: {e}", file=sys.stderr)
             raise RuntimeError(f"Azure Blog取得失敗: {e}") from e
@@ -108,26 +139,22 @@ def fetch_blog_entries(start_date, end_date):
 
 def fetch_updates_entries(start_date, end_date):
     """Release Communications OData APIをページングして対象期間の更新を返す"""
-    next_url = AZURE_UPDATES_API + "?" + urlencode({
-        "$filter": (
-            f"created ge {start_date.isoformat()}T00:00:00Z and "
-            f"created lt {(end_date + datetime.timedelta(days=1)).isoformat()}T00:00:00Z"
-        ),
-        "$top": 100,
-    })
     entries = []
-    visited_urls = set()
-
-    for _ in range(MAX_FEED_PAGES):
-        if next_url in visited_urls:
-            print(f"Warning: OData nextLink の循環を検出: {next_url}", file=sys.stderr)
-            break
-        visited_urls.add(next_url)
+    for skip in count(0, UPDATES_PAGE_SIZE):
+        query = urlencode({
+            "$filter": (
+                f"created ge {start_date.isoformat()}T00:00:00Z and "
+                f"created lt {(end_date + datetime.timedelta(days=1)).isoformat()}T00:00:00Z"
+            ),
+            "$orderby": "created desc",
+            "$top": UPDATES_PAGE_SIZE,
+            "$skip": skip,
+        })
+        request_url = f"{AZURE_UPDATES_API}?{query}"
         try:
-            with urlopen(next_url, timeout=30) as response:
-                page = json.loads(response.read().decode("utf-8"))
+            page = json.loads(read_url_with_retry(request_url).decode("utf-8"))
         except Exception as e:
-            print(f"Warning: {next_url} の取得失敗: {e}", file=sys.stderr)
+            print(f"Warning: {request_url} の取得失敗: {e}", file=sys.stderr)
             raise RuntimeError(f"Azure Updates取得失敗: {e}") from e
 
         for item in page.get("value", []):
@@ -156,17 +183,8 @@ def fetch_updates_entries(start_date, end_date):
                 "tags": tags,
             })
 
-        next_link = page.get("@odata.nextLink")
-        if not next_link:
+        if len(page.get("value", [])) < UPDATES_PAGE_SIZE:
             break
-        next_url = urljoin(AZURE_UPDATES_API, next_link)
-        if (
-            urlparse(next_url).netloc != "www.microsoft.com"
-            or not next_url.startswith("https://")
-        ):
-            raise RuntimeError("Azure Updates APIが不正なnextLinkを返しました")
-    else:
-        print(f"Warning: ODataページ数が上限({MAX_FEED_PAGES})に達しました", file=sys.stderr)
     return entries
 
 
@@ -353,8 +371,10 @@ def generate_post(start, end, token, overwrite=False):
         entries = fetch_entries(start, end)
     except Exception as e:
         print(f"Warning: ニュース取得失敗 ({type(e).__name__}: {e})")
-        print(f"再生成スキップ（ニュース取得失敗）: {filepath}")
-        return
+        if overwrite and exists:
+            print(f"再生成スキップ（ニュース取得失敗）: {filepath}")
+            return
+        raise RuntimeError(f"ニュース取得失敗: {e}") from e
     print(f"  {len(entries)}件 <- Azure Blog / Azure Updates")
 
     # 重複除去（リンクで判定）して新しい順に並べる

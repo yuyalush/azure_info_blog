@@ -84,6 +84,34 @@ class GeneratePostTests(unittest.TestCase):
         with open(self.filepath, encoding="utf-8") as post:
             self.assertEqual(post.read(), "既存の記事")
 
+    def test_normal_run_fails_when_news_sources_cannot_be_fetched(self):
+        with (
+            mock.patch.object(
+                news,
+                "fetch_entries",
+                side_effect=RuntimeError("Azure Updates unavailable"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "Azure Updates unavailable"),
+        ):
+            news.generate_post(self.start, self.end, "token")
+
+    def test_regeneration_preserves_existing_post_when_sources_fail(self):
+        self.create_existing_post()
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                news,
+                "fetch_entries",
+                side_effect=RuntimeError("Azure Updates unavailable"),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            news.generate_post(self.start, self.end, "token", overwrite=True)
+
+        with open(self.filepath, encoding="utf-8") as post:
+            self.assertEqual(post.read(), "既存の記事")
+        self.assertIn("再生成スキップ（ニュース取得失敗）", output.getvalue())
+
     def test_successful_regeneration_preserves_existing_publish_date(self):
         self.create_existing_post("---\ndate: 2026-11-09\ndraft: false\n---\n古い本文")
         entry = {
@@ -187,59 +215,84 @@ class AzureFeedTests(unittest.TestCase):
     def test_updates_api_paginates_and_normalizes_in_range_items(self):
         start = datetime.date(2026, 9, 7)
         end = datetime.date(2026, 9, 13)
-        first_page = {
-            "value": [
-                {
-                    "id": 123,
-                    "title": "Launched feature",
-                    "description": "<p>HTML &amp; text</p>",
-                    "created": "2026-09-08T10:00:00Z",
-                    "status": "Launched",
-                    "tags": ["Retirements"],
-                },
-                {
-                    "id": 124,
-                    "title": "Outside week",
-                    "description": "ignored",
-                    "created": "2026-09-14T00:00:00Z",
-                },
-            ],
-            "@odata.nextLink": (
-                "https://www.microsoft.com/releasecommunications/api/v2/azure"
-                "?$skip=2"
-            ),
-        }
-        second_page = {
-            "value": [
-                {
-                    "id": 125,
-                    "title": "Preview feature",
-                    "description": "<div>Second page</div>",
-                    "created": "2026-09-12T23:59:00Z",
-                    "status": "In preview",
-                    "tags": [],
-                }
-            ]
-        }
+        first_items = [
+            {
+                "id": index,
+                "title": f"Update {index}",
+                "description": "<p>HTML &amp; text</p>",
+                "created": "2026-09-08T10:00:00Z",
+                "status": "Launched" if index == 0 else "In preview",
+                "tags": ["Retirements"] if index == 0 else [],
+            }
+            for index in range(100)
+        ]
+        final_items = [
+            {
+                "id": index,
+                "title": f"Update {index}",
+                "description": "<div>Second page</div>",
+                "created": "2026-09-12T23:59:00Z",
+                "status": "In preview",
+                "tags": [],
+            }
+            for index in range(100, 175)
+        ]
+        pages = [first_items, final_items]
         with mock.patch.object(
             news,
             "urlopen",
             side_effect=[
-                self.http_response(json.dumps(first_page).encode()),
-                self.http_response(json.dumps(second_page).encode()),
+                self.http_response(json.dumps({"value": items}).encode())
+                for items in pages
             ],
         ) as request:
             entries = news.fetch_updates_entries(start, end)
 
-        self.assertEqual(len(entries), 2)
-        self.assertEqual(entries[0]["link"], "https://azure.microsoft.com/updates?id=123")
+        self.assertEqual(len(entries), 175)
+        self.assertEqual(entries[0]["link"], "https://azure.microsoft.com/updates?id=0")
         self.assertEqual(entries[0]["summary"], "HTML & text")
         self.assertEqual(entries[0]["source"], "updates")
-        self.assertEqual(entries[1]["published"], "2026-09-12")
+        self.assertEqual(entries[-1]["published"], "2026-09-12")
         self.assertEqual(request.call_count, 2)
-        params = parse_qs(urlparse(request.call_args_list[0].args[0]).query)
+        first_params = parse_qs(urlparse(request.call_args_list[0].args[0]).query)
+        second_params = parse_qs(urlparse(request.call_args_list[1].args[0]).query)
+        self.assertEqual(first_params["$top"], ["100"])
+        self.assertEqual(first_params["$skip"], ["0"])
+        self.assertEqual(first_params["$orderby"], ["created desc"])
+        self.assertEqual(second_params["$skip"], ["100"])
+        params = first_params
         self.assertIn("created ge 2026-09-07T00:00:00Z", params["$filter"][0])
         self.assertIn("created lt 2026-09-14T00:00:00Z", params["$filter"][0])
+
+    def test_http_request_retries_transient_error_then_succeeds(self):
+        response = self.http_response(b"ok")
+        with (
+            mock.patch.object(
+                news,
+                "urlopen",
+                side_effect=[OSError("temporary network error"), response],
+            ) as request,
+            mock.patch.object(news.time, "sleep") as sleep,
+        ):
+            result = news.read_url_with_retry("https://example.test")
+
+        self.assertEqual(result, b"ok")
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_http_request_failure_after_retries_raises_with_url_and_cause(self):
+        with (
+            mock.patch.object(
+                news,
+                "urlopen",
+                side_effect=OSError("connection reset"),
+            ) as request,
+            mock.patch.object(news.time, "sleep"),
+            self.assertRaisesRegex(RuntimeError, "connection reset"),
+        ):
+            news.read_url_with_retry("https://example.test")
+
+        self.assertEqual(request.call_count, news.HTTP_RETRIES)
 
     def test_blog_paginates_until_a_page_contains_older_articles(self):
         start = datetime.date(2026, 9, 7)
