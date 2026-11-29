@@ -73,27 +73,70 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("RuntimeError: connection refused", output.getvalue())
         self.assertIn("再生成スキップ（AI生成失敗）", output.getvalue())
 
-    def test_normal_run_skips_existing_post_without_fetching_feeds(self):
-        self.create_existing_post()
+    def test_normal_run_skips_links_already_in_existing_articles(self):
+        os.makedirs("content/posts", exist_ok=True)
+        with open("content/posts/older.md", "w", encoding="utf-8") as post:
+            post.write("[Existing](https://azure.microsoft.com/en-us/updates?id=42)")
+        entry = {
+            "source": "updates",
+            "title": "Already published",
+            "link": "https://azure.microsoft.com/ja-jp/updates/?id=42&source=rss",
+            "summary": "Summary",
+            "published": "2026-11-20",
+            "status": "",
+            "tags": [],
+        }
         with (
-            mock.patch.object(news, "fetch_entries") as fetch_entries,
+            mock.patch.object(news, "fetch_blog_entries", return_value=[]),
+            mock.patch.object(news, "fetch_updates_rss_entries", return_value=[entry]),
+            mock.patch.object(news, "generate_article_body") as generate,
         ):
-            news.generate_post(self.start, self.end, "token")
+            news.generate_normal_post(datetime.date(2026, 11, 29), "token")
 
-        fetch_entries.assert_not_called()
-        with open(self.filepath, encoding="utf-8") as post:
-            self.assertEqual(post.read(), "既存の記事")
+        generate.assert_not_called()
+        self.assertFalse(os.path.exists(self.filepath))
 
     def test_normal_run_fails_when_news_sources_cannot_be_fetched(self):
-        with (
-            mock.patch.object(
-                news,
-                "fetch_entries",
-                side_effect=RuntimeError("Azure Updates unavailable"),
-            ),
-            self.assertRaisesRegex(RuntimeError, "Azure Updates unavailable"),
-        ):
-            news.generate_post(self.start, self.end, "token")
+        with tempfile.TemporaryDirectory() as working_dir:
+            original_dir = os.getcwd()
+            os.chdir(working_dir)
+            self.addCleanup(lambda: os.chdir(original_dir))
+            entry = {
+                "source": "blog",
+                "title": "New",
+                "link": "https://example.test/new",
+                "summary": "Summary",
+                "published": "2026-11-20",
+                "status": "",
+                "tags": [],
+            }
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                mock.patch.object(news, "get_week_range", return_value=(self.start, self.end)),
+                mock.patch.object(news, "fetch_blog_entries", return_value=[entry]),
+                mock.patch.object(news, "fetch_updates_rss_entries", return_value=[]),
+                mock.patch.object(news, "generate_article_body", side_effect=RuntimeError("AI unavailable")),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                news.main()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertFalse(os.path.exists(self.filepath))
+
+    def test_normal_run_fails_when_a_feed_fetch_fails_without_creating_post(self):
+        with tempfile.TemporaryDirectory() as working_dir:
+            original_dir = os.getcwd()
+            os.chdir(working_dir)
+            self.addCleanup(lambda: os.chdir(original_dir))
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                mock.patch.object(news, "get_week_range", return_value=(self.start, self.end)),
+                mock.patch.object(news, "fetch_blog_entries", side_effect=RuntimeError("feed down")),
+                mock.patch.object(news, "fetch_updates_rss_entries", return_value=[]),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                news.main()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertFalse(os.path.exists(self.filepath))
 
     def test_regeneration_preserves_existing_post_when_sources_fail(self):
         self.create_existing_post()
@@ -146,6 +189,66 @@ class WeekRangeTests(unittest.TestCase):
             (datetime.date(2026, 11, 16), datetime.date(2026, 11, 22)),
         )
 
+    def test_normalize_url_removes_locale_slash_query_and_fragment(self):
+        self.assertEqual(
+            news.normalize_url(
+                "HTTPS://Azure.Microsoft.COM/ja-jp/blog/announcement/"
+                "?utm_source=rss#details"
+            ),
+            "https://azure.microsoft.com/blog/announcement",
+        )
+        self.assertEqual(
+            news.normalize_url(
+                "https://azure.microsoft.com/en-us/updates/?id=123&source=rss#top"
+            ),
+            "https://azure.microsoft.com/updates?id=123",
+        )
+
+    def test_filter_unpublished_entries_enforces_date_window_and_normalized_links(self):
+        entries = [
+            {
+                "title": "Already linked",
+                "link": "https://azure.microsoft.com/ja-jp/blog/existing/?utm=1",
+                "published": "2026-11-20",
+            },
+            {
+                "title": "Too old",
+                "link": "https://azure.microsoft.com/blog/old",
+                "published": "2026-10-29",
+            },
+            {
+                "title": "New",
+                "link": "https://azure.microsoft.com/en-us/blog/new/",
+                "published": "2026-10-30",
+            },
+        ]
+        result = news.filter_unpublished_entries(
+            entries,
+            {"https://azure.microsoft.com/blog/existing"},
+            datetime.date(2026, 10, 30),
+            datetime.date(2026, 11, 29),
+        )
+
+        self.assertEqual([entry["title"] for entry in result], ["New"])
+
+    def test_extract_posted_links_normalizes_urls_in_post_markdown(self):
+        with tempfile.TemporaryDirectory() as working_dir:
+            posts_dir = os.path.join(working_dir, "content", "posts")
+            os.makedirs(posts_dir, exist_ok=True)
+            with open(os.path.join(posts_dir, "links.md"), "w", encoding="utf-8") as post:
+                post.write(
+                    "[Blog](HTTPS://Azure.Microsoft.COM/en-us/blog/existing/?utm=1#top)\n"
+                    "[Update](https://azure.microsoft.com/ja-jp/updates/?id=42&source=rss)"
+                )
+
+            self.assertEqual(
+                news.extract_posted_links(posts_dir),
+                {
+                    "https://azure.microsoft.com/blog/existing",
+                    "https://azure.microsoft.com/updates?id=42",
+                },
+            )
+
 
 class ModelRequestTests(unittest.TestCase):
     def test_uses_github_models_endpoint_model_and_output_limit(self):
@@ -180,30 +283,50 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(request["model"], "openai/gpt-4.1-mini")
         self.assertEqual(request["max_tokens"], 4000)
         prompt = request["messages"][0]["content"]
-        self.assertEqual(prompt.count("- [News "), 30)
+        self.assertEqual(prompt.count("- [News "), 20)
         self.assertEqual(result, "日本語")
 
-    def test_fallback_keeps_the_20_most_recent_entries(self):
+    def test_other_updates_are_translated_and_listed_after_twenty_summaries(self):
         entries = [
             {
-                "title": f"News {index}",
+                "source": "updates" if index % 2 else "blog",
+                "title": f"English update {index}",
                 "link": f"https://example.test/{index}",
-                "summary": "Summary",
-                "published": (datetime.date(2026, 11, 1) + datetime.timedelta(days=index)).isoformat(),
+                "summary": "English description",
+                "published": f"2026-11-{20 + index % 9:02d}",
+                "status": "Launched" if index == 0 else "",
+                "tags": ["Retirements"] if index == 1 else [],
             }
             for index in range(25)
         ]
+        with (
+            mock.patch.object(news, "generate_with_ai", return_value="## Highlights\n- 要約") as summarize,
+            mock.patch.object(
+                news,
+                "translate_titles_with_ai",
+                side_effect=lambda batch, _token: [f"日本語タイトル {i}" for i, _ in enumerate(batch)],
+            ) as translate,
+        ):
+            body = news.generate_article_body(
+                entries,
+                datetime.date(2026, 11, 23),
+                datetime.date(2026, 11, 29),
+                "token",
+            )
 
-        body = news.generate_simple(
-            entries,
-            datetime.date(2026, 11, 2),
-            datetime.date(2026, 11, 8),
+        summarized = summarize.call_args.args[0]
+        untranslated = translate.call_args.args[0]
+        self.assertEqual(len(summarized), 20)
+        self.assertEqual(len(untranslated), 5)
+        self.assertIn("## その他の更新", body)
+        self.assertEqual(body.count("日本語タイトル"), 5)
+        self.assertNotIn("English update 24", body)
+        self.assertEqual(
+            {entry["link"] for entry in untranslated},
+            {entry["link"] for entry in entries} - {entry["link"] for entry in summarized},
         )
-
-        self.assertEqual(body.count("### ["), 20)
-        self.assertIn("News 24", body)
-        self.assertNotIn("News 4]", body)
-
+        for entry in untranslated:
+            self.assertIn(entry["link"], body)
 
 class AzureFeedTests(unittest.TestCase):
     @staticmethod
@@ -263,6 +386,38 @@ class AzureFeedTests(unittest.TestCase):
         params = first_params
         self.assertIn("created ge 2026-09-07T00:00:00Z", params["$filter"][0])
         self.assertIn("created lt 2026-09-14T00:00:00Z", params["$filter"][0])
+
+    def test_updates_rss_only_returns_recent_in_range_entries(self):
+        rss_entries = [
+            {
+                "published_parsed": (2026, 11, 20, 0, 0, 0),
+                "title": "Recent update",
+                "link": "https://azure.microsoft.com/en-us/updates?id=123",
+                "summary": "<p>Recent description</p>",
+            },
+            {
+                "published_parsed": (2026, 10, 1, 0, 0, 0),
+                "title": "Old update",
+                "link": "https://azure.microsoft.com/updates?id=456",
+                "summary": "Old description",
+            },
+        ]
+        with (
+            mock.patch.object(news, "read_url_with_retry", return_value=b"feed"),
+            mock.patch.object(
+                news.feedparser,
+                "parse",
+                return_value=types.SimpleNamespace(entries=rss_entries),
+            ),
+        ):
+            entries = news.fetch_updates_rss_entries(
+                datetime.date(2026, 10, 30),
+                datetime.date(2026, 11, 29),
+            )
+
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["link"], "https://azure.microsoft.com/updates?id=123")
+        self.assertEqual(entries[0]["summary"], "Recent description")
 
     def test_http_request_retries_transient_error_then_succeeds(self):
         response = self.http_response(b"ok")

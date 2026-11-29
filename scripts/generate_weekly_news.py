@@ -6,6 +6,7 @@ Hugo用Markdownファイルとして出力します。
 """
 
 import datetime
+import glob
 import html
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 import time
 from itertools import count
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import urlopen
 
 import feedparser
@@ -22,6 +23,7 @@ from openai import OpenAI
 
 AZURE_BLOG_FEED = "https://azure.microsoft.com/en-us/blog/feed/"
 AZURE_UPDATES_API = "https://www.microsoft.com/releasecommunications/api/v2/azure"
+AZURE_UPDATES_RSS = "https://www.microsoft.com/releasecommunications/api/v2/azure/rss"
 MAX_FEED_PAGES = 30
 UPDATES_PAGE_SIZE = 100
 HTTP_RETRIES = 3
@@ -30,6 +32,8 @@ GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference"
 MODEL_NAME = "openai/gpt-4.1-mini"
 MAX_ARTICLES = 20
 AI_INPUT_LIMIT = 30
+TITLE_TRANSLATION_BATCH_SIZE = 40
+RECENT_DAYS = 30
 MAX_OUTPUT_TOKENS = 4000
 
 
@@ -137,6 +141,39 @@ def fetch_blog_entries(start_date, end_date):
     return entries
 
 
+def fetch_updates_rss_entries(start_date, end_date):
+    """Azure Updates RSSから対象期間の更新を取得"""
+    try:
+        feed = feedparser.parse(read_url_with_retry(AZURE_UPDATES_RSS))
+    except Exception as e:
+        raise RuntimeError(f"Azure Updates RSS取得失敗: {e}") from e
+
+    entries = []
+    for item in feed.entries:
+        pub_date = parse_date(
+            item.get("published_parsed") or item.get("updated_parsed")
+        )
+        if not pub_date or not start_date <= pub_date <= end_date:
+            continue
+        item_id = ""
+        query = parse_qs(urlsplit(item.get("link", "")).query)
+        if query.get("id"):
+            item_id = query["id"][0]
+        entries.append({
+            "source": "updates",
+            "title": (item.get("title") or "").strip(),
+            "link": (
+                f"https://azure.microsoft.com/updates?id={item_id}"
+                if item_id else item.get("link", "")
+            ),
+            "summary": clean_html(item.get("summary", ""))[:400],
+            "published": pub_date.isoformat(),
+            "status": "",
+            "tags": [],
+        })
+    return entries
+
+
 def fetch_updates_entries(start_date, end_date):
     """Release Communications OData APIをページングして対象期間の更新を返す"""
     entries = []
@@ -189,7 +226,7 @@ def fetch_updates_entries(start_date, end_date):
 
 
 def fetch_entries(start_date, end_date):
-    """Azure BlogとAzure Updatesから対象期間のエントリを取得"""
+    """過去分再生成用にAzure BlogとAzure Updates APIから週次エントリを取得"""
     entries = []
     failures = []
     for fetcher in (fetch_blog_entries, fetch_updates_entries):
@@ -200,6 +237,62 @@ def fetch_entries(start_date, end_date):
     if failures:
         raise RuntimeError("; ".join(failures))
     return entries
+
+
+def normalize_url(url):
+    """照合用URLをロケール・余分なクエリ・フラグメントなしに正規化する"""
+    try:
+        parsed = urlsplit(url.strip().rstrip(".,;:'\""))
+    except ValueError:
+        return ""
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+
+    scheme = parsed.scheme.lower()
+    host = parsed.netloc.lower()
+    path = re.sub(r"^/[a-z]{2}(?:-[a-z]{2})?(?=/|$)", "", parsed.path, flags=re.IGNORECASE)
+    if path != "/":
+        path = path.rstrip("/")
+
+    query = ""
+    if path.rstrip("/").lower().endswith("/updates"):
+        update_id = parse_qs(parsed.query).get("id", [])
+        if update_id:
+            query = urlencode({"id": update_id[0]})
+    return urlunsplit((scheme, host, path, query, ""))
+
+
+def extract_posted_links(posts_dir="content/posts"):
+    """既存記事に掲載済みのリンクを正規化して集める"""
+    links = set()
+    for filepath in glob.glob(os.path.join(posts_dir, "*.md")):
+        try:
+            with open(filepath, encoding="utf-8") as post:
+                content = post.read()
+        except OSError:
+            continue
+        for match in re.findall(r"https?://[^\s<>()\]]+", content, flags=re.IGNORECASE):
+            normalized = normalize_url(match)
+            if normalized:
+                links.add(normalized)
+    return links
+
+
+def filter_unpublished_entries(entries, posted_links, cutoff_date, end_date):
+    """30日以内かつ既存記事に掲載されていないリンクのみ返す"""
+    unique = []
+    seen = set()
+    for entry in entries:
+        pub_date = parse_date(entry.get("published"))
+        link = normalize_url(entry.get("link", ""))
+        if not pub_date or not cutoff_date <= pub_date <= end_date or not link:
+            continue
+        if link in posted_links or link in seen:
+            continue
+        seen.add(link)
+        unique.append(entry)
+    unique.sort(key=lambda e: (e["published"], normalize_url(e["link"])), reverse=True)
+    return unique
 
 
 def select_ai_entries(entries, limit=AI_INPUT_LIMIT):
@@ -252,7 +345,10 @@ def generate_with_ai(entries, start_date, end_date, github_token):
     client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
 
     period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
-    selected_entries = select_ai_entries(entries)
+    selected_entries = select_ai_entries(
+        entries,
+        limit=min(MAX_ARTICLES, AI_INPUT_LIMIT),
+    )
     news_items = []
     for entry in selected_entries:
         metadata = [entry.get("source", "Azure")]
@@ -280,7 +376,7 @@ def generate_with_ai(entries, start_date, end_date, github_token):
 - 冒頭に「今週のハイライト」を箇条書きで3〜5件まとめる
 - 続いてカテゴリ別（AI・機械学習、コンピューティング、セキュリティ、開発ツール、その他）に整理
 - 各ニュースを2〜3文で日本語要約し、元記事リンクを必ず付ける
-- 個別ニュースの掲載は最大{MAX_ARTICLES}件までとする
+- 各ニュースの見出しは元タイトルを日本語に翻訳し、要約対象は最大{MAX_ARTICLES}件までとする
 - エンジニア向けの簡潔・実用的な文体で書く
 """
 
@@ -293,36 +389,66 @@ def generate_with_ai(entries, start_date, end_date, github_token):
     return response.choices[0].message.content
 
 
-def generate_simple(entries, start_date, end_date):
-    """AIなしのシンプルなフォールバック記事生成"""
-    period = f"{start_date.strftime('%Y年%m月%d日')}〜{end_date.strftime('%Y年%m月%d日')}"
-
-    if not entries:
-        return (
-            f"今週（{period}）はAzureの主要アップデートが見つかりませんでした。\n\n"
-            "最新情報は下記公式サイトをご確認ください。\n\n"
-            "- [Azure ブログ](https://azure.microsoft.com/ja-jp/blog/)\n"
-            "- [Azure アップデート](https://azure.microsoft.com/ja-jp/updates/)\n"
+def translate_titles_with_ai(entries, github_token):
+    """一覧掲載用タイトルをAIで日本語に翻訳する"""
+    client = OpenAI(base_url=GITHUB_MODELS_ENDPOINT, api_key=github_token)
+    translated = []
+    for offset in range(0, len(entries), TITLE_TRANSLATION_BATCH_SIZE):
+        batch = entries[offset:offset + TITLE_TRANSLATION_BATCH_SIZE]
+        titles = json.dumps([entry["title"] for entry in batch], ensure_ascii=False)
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[{
+                "role": "user",
+                "content": (
+                    "次のAzureニュースのタイトルを日本語に翻訳してください。"
+                    "製品名などの固有名詞は維持してください。"
+                    "入力と同じ順序・件数の日本語タイトルだけをJSON配列で返し、"
+                    "説明やMarkdownは付けないでください。\n"
+                    f"{titles}"
+                ),
+            }],
+            max_tokens=MAX_OUTPUT_TOKENS,
+            temperature=0,
         )
+        content = response.choices[0].message.content
+        try:
+            batch_titles = json.loads(content)
+        except (TypeError, json.JSONDecodeError) as e:
+            raise ValueError(f"タイトル翻訳結果が不正です: {e}") from e
+        if (
+            not isinstance(batch_titles, list)
+            or len(batch_titles) != len(batch)
+            or any(not isinstance(title, str) or not title.strip() for title in batch_titles)
+        ):
+            raise ValueError("タイトル翻訳の件数または形式が不正です")
+        translated.extend(title.strip() for title in batch_titles)
+    return translated
 
-    lines = [
-        f"今週（{period}）のAzure最新情報をまとめてお届けします。\n",
-        "## 今週のアップデート\n",
+
+def generate_article_body(entries, start_date, end_date, github_token):
+    """要約記事と、要約対象外タイトルの日本語リンク一覧を組み立てる"""
+    prioritized = select_ai_entries(entries, limit=MAX_ARTICLES)
+    summarized_links = {normalize_url(entry["link"]) for entry in prioritized}
+    remaining = [
+        entry for entry in entries
+        if normalize_url(entry["link"]) not in summarized_links
     ]
-    recent_entries = sorted(
-        entries,
-        key=lambda e: (e["published"], e["link"], e["title"]),
-        reverse=True,
-    )
-    for e in recent_entries[:MAX_ARTICLES]:
-        lines.append(f"### [{e['title']}]({e['link']})")
-        lines.append(f"*公開日: {e['published']}*\n")
-        lines.append("この更新の詳細は、リンク先の公式記事をご確認ください。\n")
-    lines += [
-        "---",
-        "*この記事は自動生成されました。詳細は各リンク先をご確認ください。*",
-    ]
-    return "\n".join(lines)
+
+    summary = generate_with_ai(prioritized, start_date, end_date, github_token)
+    if not summary or not summary.strip():
+        raise ValueError("AI生成結果が空です")
+
+    if remaining:
+        titles = translate_titles_with_ai(remaining, github_token)
+        lines = ["", "## その他の更新", ""]
+        for entry, title in zip(remaining, titles):
+            lines.append(
+                f"- [{title}]({entry['link']}) "
+                f"（公開日: {entry['published']}）"
+            )
+        summary += "\n" + "\n".join(lines)
+    return summary
 
 
 def build_post(body, start_date, end_date, publish_date=None):
@@ -363,15 +489,12 @@ def get_existing_publish_date(filepath):
 def generate_post(start, end, token, overwrite=False):
     filepath = f"content/posts/azure-weekly-{start.strftime('%Y-%m-%d')}.md"
     exists = os.path.exists(filepath)
-    if exists and not overwrite:
-        print(f"スキップ（既存）: {filepath}")
-        return
 
     try:
         entries = fetch_entries(start, end)
     except Exception as e:
         print(f"Warning: ニュース取得失敗 ({type(e).__name__}: {e})")
-        if overwrite and exists:
+        if overwrite:
             print(f"再生成スキップ（ニュース取得失敗）: {filepath}")
             return
         raise RuntimeError(f"ニュース取得失敗: {e}") from e
@@ -387,32 +510,24 @@ def generate_post(start, end, token, overwrite=False):
     unique.sort(key=lambda e: (e["published"], e["link"], e["title"]), reverse=True)
     print(f"取得完了: {len(unique)}件（重複除去後）")
 
-    if overwrite and exists and not unique:
+    if overwrite and not unique:
         print(f"再生成スキップ（対象期間のニュースなし）: {filepath}")
         return
 
-    body = None
-    ai_failed = False
-    if unique:
-        try:
-            print("GitHub Models API で記事生成中...")
-            body = generate_with_ai(unique, start, end, token)
-            if not body or not body.strip():
-                raise ValueError("AI生成結果が空です")
-            print("AI生成完了")
-        except Exception as e:
-            ai_failed = True
-            print(
-                f"Warning: AI生成失敗 ({type(e).__name__}: {e})、"
-                "シンプル形式にフォールバック"
-            )
-
-    if overwrite and exists and ai_failed:
-        print(f"再生成スキップ（AI生成失敗）: {filepath}")
+    if not unique:
+        print(f"スキップ（対象期間のニュースなし）: {filepath}")
         return
 
-    if body is None:
-        body = generate_simple(unique, start, end)
+    try:
+        print("GitHub Models API で記事生成中...")
+        body = generate_article_body(unique, start, end, token)
+        print("AI生成完了")
+    except Exception as e:
+        print(f"Warning: AI生成失敗 ({type(e).__name__}: {e})")
+        if overwrite:
+            print(f"再生成スキップ（AI生成失敗）: {filepath}")
+            return
+        raise RuntimeError(f"AI生成失敗: {e}") from e
 
     publish_date = get_existing_publish_date(filepath) if exists and overwrite else None
     if overwrite and publish_date is None:
@@ -428,6 +543,45 @@ def generate_post(start, end, token, overwrite=False):
         print(f"記事作成: {filepath}")
 
 
+def generate_normal_post(today, token):
+    """直近30日の未掲載記事を既存の実行週記事に追加する"""
+    start, end = get_week_range(today)
+    filepath = f"content/posts/azure-weekly-{start.strftime('%Y-%m-%d')}.md"
+    cutoff_date = today - datetime.timedelta(days=RECENT_DAYS)
+    try:
+        entries = (
+            fetch_blog_entries(cutoff_date, today)
+            + fetch_updates_rss_entries(cutoff_date, today)
+        )
+    except Exception as e:
+        raise RuntimeError(f"ニュース取得失敗: {e}") from e
+
+    posted_links = extract_posted_links()
+    unpublished = filter_unpublished_entries(entries, posted_links, cutoff_date, today)
+    print(f"直近30日の未掲載ニュース: {len(unpublished)}件")
+    if not unpublished:
+        print(f"スキップ（新しい未掲載記事なし）: {filepath}")
+        return None
+
+    try:
+        body = generate_article_body(unpublished, cutoff_date, today, token)
+    except Exception as e:
+        print(f"Warning: AI生成失敗 ({type(e).__name__}: {e})")
+        raise RuntimeError(f"AI生成失敗: {e}") from e
+
+    if os.path.exists(filepath):
+        with open(filepath, "a", encoding="utf-8") as post:
+            post.write(f"\n\n---\n\n## 追加更新（{today.isoformat()}）\n\n{body}\n")
+        print(f"記事に未掲載分を追加: {filepath}")
+    else:
+        _, content = build_post(body, start, end)
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        with open(filepath, "w", encoding="utf-8") as post:
+            post.write(content)
+        print(f"記事作成: {filepath}")
+    return filepath
+
+
 def main():
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -435,22 +589,23 @@ def main():
         sys.exit(1)
 
     regenerate_recent = os.environ.get("REGENERATE_RECENT") == "true"
-    if regenerate_recent:
-        week_ranges = get_recent_week_ranges()
-        print(f"直近3か月の記事を再生成: {len(week_ranges)}週")
-    else:
-        week_ranges = [get_week_range()]
+    try:
+        if regenerate_recent:
+            week_ranges = get_recent_week_ranges()
+            print(f"直近3か月の記事を再生成: {len(week_ranges)}週")
+            for start, end in week_ranges:
+                print(f"対象期間: {start} 〜 {end}")
+                generate_post(start, end, token, overwrite=True)
+            return
 
-    for start, end in week_ranges:
-        print(f"対象期間: {start} 〜 {end}")
-        generate_post(start, end, token, overwrite=regenerate_recent)
-
-    if not regenerate_recent:
+        filepath = generate_normal_post(datetime.date.today(), token)
         gha_output = os.environ.get("GITHUB_OUTPUT")
-        if gha_output:
-            filepath = f"content/posts/azure-weekly-{week_ranges[0][0].strftime('%Y-%m-%d')}.md"
-            with open(gha_output, "a") as f:
-                f.write(f"filepath={filepath}\n")
+        if gha_output and filepath:
+            with open(gha_output, "a", encoding="utf-8") as output:
+                output.write(f"filepath={filepath}\n")
+    except Exception as e:
+        print(f"Error: ニュース記事生成に失敗しました: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
