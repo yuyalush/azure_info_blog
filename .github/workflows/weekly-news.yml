@@ -14,8 +14,7 @@ on:
 permissions:
   contents: write
   pages: write
-  id-token: write
-  models: read  # GitHub Models API アクセス用
+  id-token: write  # GitHub Pages と Azure への OIDC ログイン用
 
 concurrency:
   group: "pages"
@@ -42,11 +41,19 @@ jobs:
           python-version: '3.11'
 
       - name: Install Python dependencies
-        run: pip install feedparser openai
+        run: pip install feedparser openai azure-identity
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Generate weekly news article
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ vars.AZURE_OPENAI_DEPLOYMENT }}
           REGENERATE_RECENT: ${{ github.event_name == 'workflow_dispatch' && inputs.regenerate_recent }}
         run: python scripts/generate_weekly_news.py
 

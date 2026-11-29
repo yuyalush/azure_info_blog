@@ -54,7 +54,7 @@ main にプッシュ
         ├─① 直近30日の未掲載情報を取得
         │     - Azure Blog: https://azure.microsoft.com/en-us/blog/feed/ （pagedで過去記事を取得）
         │     - Azure Updates: https://www.microsoft.com/releasecommunications/api/v2/azure/rss
-        ├─② GitHub Models API（openai/gpt-4.1-mini）で日本語記事を自動生成（最大20件）
+        ├─② Azure AI Foundry（gpt-6-luna）で日本語記事を自動生成（要約は最大20件、残りは一覧）
         │     └─ 残りの記事はタイトルを日本語に翻訳し「その他の更新」に一覧化
         │     ※ 取得またはAI生成に失敗した場合、英語の記事を公開せずWorkflowを失敗
         ├─③ Hugo Markdown形式で記事ファイルを生成
@@ -63,7 +63,23 @@ main にプッシュ
         └─⑤ Hugo ビルド → GitHub Pages デプロイ
 ```
 
-モデルは、`gpt-4o-mini` より指示追従・推論性能が向上したGPT-4.1 miniを選び、日本語翻訳・要約の品質を高めます。小型モデルを週1回だけ利用し、出力を最大4,000トークンに制限して利用量を抑えます。
+記事生成には Azure AI Foundry にデプロイした `gpt-6-luna`（GlobalStandard・従量課金）を使います。GitHub Models は 2026-07-30 に提供終了したため、移行しました。推論モデルのため `max_completion_tokens` と `reasoning_effort: low` で呼び出します（`temperature` は指定できません）。
+
+### Azure との接続（OIDC）
+
+API キーは使わず、GitHub Actions の OIDC で Entra ID にログインし、Azure OpenAI を呼び出します（リソース側でキー認証は無効化済み）。リポジトリの **Variables** に次の値を設定します。
+
+| Variable | 内容 |
+|---|---|
+| `AZURE_CLIENT_ID` | GitHub Actions 用アプリ登録のクライアント ID |
+| `AZURE_TENANT_ID` | テナント ID |
+| `AZURE_SUBSCRIPTION_ID` | サブスクリプション ID |
+| `AZURE_OPENAI_ENDPOINT` | `https://<リソース名>.cognitiveservices.azure.com` |
+| `AZURE_OPENAI_DEPLOYMENT` | デプロイ名（省略時は `gpt-6-luna`） |
+
+アプリ登録には、リポジトリの `environment:github-pages` と `ref:refs/heads/main` のフェデレーション資格情報と、AI リソースへの `Cognitive Services OpenAI User` ロールを付与しています。
+
+ローカルで実行する場合は `az login` したうえで（同じロールが必要）、`AZURE_OPENAI_ENDPOINT` を設定して `python scripts/generate_weekly_news.py` を実行します。
 
 通常実行では、直近30日以内に公開された更新から、既存の `content/posts/*.md` に掲載済みのリンクを除外します。URL照合ではロケール、末尾スラッシュ、不要なクエリ・フラグメントを正規化し、Azure Updatesは `id` で照合します。重要な更新は最大20件まで日本語で要約し、それ以外も日本語タイトルに翻訳して「その他の更新」に掲載します。
 
@@ -138,5 +154,5 @@ description: "記事の説明文"
 | テーマ | [PaperMod](https://github.com/adityatelange/hugo-PaperMod) |
 | ホスティング | [GitHub Pages](https://pages.github.com/) |
 | CI/CD | [GitHub Actions](https://github.com/features/actions) |
-| AI記事生成 | [GitHub Models](https://github.com/marketplace/models) (openai/gpt-4.1-mini) |
+| AI記事生成 | [Azure AI Foundry](https://ai.azure.com/) (gpt-6-luna) |
 | 言語 | 日本語 |
